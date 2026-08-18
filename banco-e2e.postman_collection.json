@@ -1,0 +1,985 @@
+{
+  "info": {
+    "name": "Banco — E2E microservicios reactivos",
+    "description": "Flujo end-to-end completo del ecosistema bancario, en el orden en que las cosas tienen que ocurrir.\n\nCada petición encadena la siguiente por variables de colección: el login guarda el token, la creación del cliente guarda su id, la apertura de cuenta guarda el número de cuenta, y así. **Ejecuta la carpeta entera con el Collection Runner**, no peticiones sueltas: una sola petición fuera de orden falla porque le falta la variable que produce la anterior.\n\nTodo pasa por el API Gateway (:8080), no por los puertos directos de cada servicio. Es a propósito: así se prueba también el filtro JWT y el routing.\n\nLas peticiones que mueven dinero mandan `Idempotency-Key`. La carpeta 08 la reenvía a propósito para comprobar que un reintento no duplica el movimiento.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080/api/v1", "type": "string" },
+    { "key": "runId", "value": "", "type": "string" },
+    { "key": "accessToken", "value": "", "type": "string" },
+    { "key": "refreshToken", "value": "", "type": "string" },
+    { "key": "personalCustomerId", "value": "", "type": "string" },
+    { "key": "businessCustomerId", "value": "", "type": "string" },
+    { "key": "savingsAccountId", "value": "", "type": "string" },
+    { "key": "checkingAccountId", "value": "", "type": "string" },
+    { "key": "savingsAccountNumber", "value": "", "type": "string" },
+    { "key": "creditCardId", "value": "", "type": "string" },
+    { "key": "debitCardId", "value": "", "type": "string" },
+    { "key": "creditId", "value": "", "type": "string" },
+    { "key": "walletPhone", "value": "", "type": "string" },
+    { "key": "depositIdempotencyKey", "value": "", "type": "string" },
+    { "key": "firstDepositTxId", "value": "", "type": "string" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{accessToken}}", "type": "string" }]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Un identificador único por ejecución. Sin esto, la segunda vez que",
+          "// corres la colección chocarías con el documento del cliente ya",
+          "// registrado (RN-02) y todo fallaría con 409.",
+          "if (!pm.collectionVariables.get('runId')) {",
+          "  pm.collectionVariables.set('runId', Date.now().toString().slice(-8));",
+          "}"
+        ]
+      }
+    },
+    {
+      "listen": "test",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Comprobaciones que valen para TODA petición del ecosistema.",
+          "pm.test('Responde con X-Correlation-Id', function () {",
+          "  pm.expect(pm.response.headers.has('X-Correlation-Id')).to.be.true;",
+          "});",
+          "",
+          "// Si algo falla, el cuerpo debe seguir el formato RFC 7807 del banco.",
+          "if (pm.response.code >= 400) {",
+          "  pm.test('El error usa el formato ApiError del banco', function () {",
+          "    const b = pm.response.json();",
+          "    pm.expect(b).to.have.property('code');",
+          "    pm.expect(b.code).to.match(/^BNK-\\d{4}$/);",
+          "    pm.expect(b).to.have.property('status');",
+          "    pm.expect(b).to.have.property('timestamp');",
+          "  });",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "00 · Salud del ecosistema",
+      "item": [
+        {
+          "name": "Gateway UP",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "http://localhost:8080/actuator/health", "protocol": "http", "host": ["localhost"], "port": "8080", "path": ["actuator", "health"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200', () => pm.response.to.have.status(200));",
+              "pm.test('status UP', () => pm.expect(pm.response.json().status).to.eql('UP'));"
+            ]}
+          }]
+        },
+        {
+          "name": "Config Server sirve banco-rules",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "http://localhost:8888/banco-rules/default", "protocol": "http", "host": ["localhost"], "port": "8888", "path": ["banco-rules", "default"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200', () => pm.response.to.have.status(200));",
+              "pm.test('Entrega las reglas de producto', function () {",
+              "  // Requisito del enunciado: las comisiones y limites salen del",
+              "  // Config Server, no del application.yml de cada servicio.",
+              "  pm.expect(pm.response.text()).to.include('banco.rules');",
+              "});"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "01 · Autenticación (JWT)",
+      "item": [
+        {
+          "name": "Registrar usuario",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"username\": \"arojas{{runId}}\",\n  \"email\": \"arojas{{runId}}@example.com\",\n  \"password\": \"Secreta123!\"\n}" },
+            "url": { "raw": "{{baseUrl}}/auth/register", "host": ["{{baseUrl}}"], "path": ["auth", "register"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));"
+            ]}
+          }]
+        },
+        {
+          "name": "Login → guarda el token",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"username\": \"arojas{{runId}}\",\n  \"password\": \"Secreta123!\"\n}" },
+            "url": { "raw": "{{baseUrl}}/auth/login", "host": ["{{baseUrl}}"], "path": ["auth", "login"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "const b = pm.response.json();",
+              "pm.test('Devuelve access y refresh', function () {",
+              "  pm.expect(b).to.have.property('accessToken');",
+              "  pm.expect(b).to.have.property('refreshToken');",
+              "  pm.expect(b.tokenType).to.eql('Bearer');",
+              "});",
+              "pm.collectionVariables.set('accessToken', b.accessToken);",
+              "pm.collectionVariables.set('refreshToken', b.refreshToken);"
+            ]}
+          }]
+        },
+        {
+          "name": "SEGURIDAD · sin token responde 401",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/customers", "host": ["{{baseUrl}}"], "path": ["customers"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('401', () => pm.response.to.have.status(401));",
+              "pm.test('Codigo BNK-4000', () => pm.expect(pm.response.json().code).to.eql('BNK-4000'));"
+            ]}
+          }]
+        },
+        {
+          "name": "SEGURIDAD · no se puede falsificar X-User-Roles",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [
+              { "key": "X-User-Id", "value": "atacante" },
+              { "key": "X-User-Roles", "value": "ROLE_ADMIN" },
+              { "key": "X-Customer-Id", "value": "cliente-ajeno" }
+            ],
+            "url": { "raw": "{{baseUrl}}/customers", "host": ["{{baseUrl}}"], "path": ["customers"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "// La prueba de seguridad mas importante de la coleccion. El gateway",
+              "// borra las cabeceras X-User-* que vengan de fuera ANTES de decidir",
+              "// nada. Si esto devolviera 200, cualquiera seria administrador",
+              "// mandando una cabecera.",
+              "pm.test('Sigue exigiendo token pese a las cabeceras falsas', function () {",
+              "  pm.response.to.have.status(401);",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "GET /auth/me",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/auth/me", "host": ["{{baseUrl}}"], "path": ["auth", "me"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "02 · Clientes (RN-01 a RN-05)",
+      "item": [
+        {
+          "name": "Crear cliente PERSONAL",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"customerType\": \"PERSONAL\",\n  \"documentType\": \"DNI\",\n  \"documentNumber\": \"4{{runId}}\",\n  \"fullName\": \"Ana Rojas\",\n  \"email\": \"ana{{runId}}@example.com\",\n  \"phoneNumber\": \"987654321\"\n}" },
+            "url": { "raw": "{{baseUrl}}/customers", "host": ["{{baseUrl}}"], "path": ["customers"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "pm.test('Devuelve el header Location', () => pm.expect(pm.response.headers.has('Location')).to.be.true);",
+              "const b = pm.response.json();",
+              "pm.collectionVariables.set('personalCustomerId', b.id);",
+              "pm.test('Nace con perfil ESTANDAR y activo', function () {",
+              "  pm.expect(b.profile).to.eql('ESTANDAR');",
+              "  pm.expect(b.status).to.eql('ACTIVE');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-02 · documento duplicado → 409",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"customerType\": \"PERSONAL\",\n  \"documentType\": \"DNI\",\n  \"documentNumber\": \"4{{runId}}\",\n  \"fullName\": \"Impostora\",\n  \"email\": \"otra{{runId}}@example.com\"\n}" },
+            "url": { "raw": "{{baseUrl}}/customers", "host": ["{{baseUrl}}"], "path": ["customers"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+              "pm.test('Codigo BNK-1010', () => pm.expect(pm.response.json().code).to.eql('BNK-1010'));"
+            ]}
+          }]
+        },
+        {
+          "name": "Crear cliente EMPRESARIAL con titular",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"customerType\": \"EMPRESARIAL\",\n  \"documentType\": \"RUC\",\n  \"documentNumber\": \"20{{runId}}1\",\n  \"fullName\": \"Constructora Andes SAC\",\n  \"email\": \"contacto{{runId}}@andes.pe\",\n  \"holders\": [\n    { \"documentType\": \"DNI\", \"documentNumber\": \"45678912\", \"fullName\": \"Luis Paredes\" }\n  ]\n}" },
+            "url": { "raw": "{{baseUrl}}/customers", "host": ["{{baseUrl}}"], "path": ["customers"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "const b = pm.response.json();",
+              "pm.collectionVariables.set('businessCustomerId', b.id);",
+              "pm.test('RN-04 conserva el titular', () => pm.expect(b.holders).to.have.lengthOf(1));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-03 · empresarial no puede ser VIP → 422",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"profile\": \"VIP\"\n}" },
+            "url": { "raw": "{{baseUrl}}/customers/{{businessCustomerId}}/profile", "host": ["{{baseUrl}}"], "path": ["customers", "{{businessCustomerId}}", "profile"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('422 Unprocessable', () => pm.response.to.have.status(422));",
+              "pm.test('Cita la regla RN-03', function () {",
+              "  const b = pm.response.json();",
+              "  pm.expect(b.rule || '').to.include('RN-03');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "GET cliente por id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/customers/{{personalCustomerId}}", "host": ["{{baseUrl}}"], "path": ["customers", "{{personalCustomerId}}"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Es el cliente que creamos', () => pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('personalCustomerId')));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "03 · Cuentas (RN-10 a RN-19)",
+      "item": [
+        {
+          "name": "Abrir cuenta de AHORRO",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{personalCustomerId}}\",\n  \"accountType\": \"AHORRO\",\n  \"currency\": \"PEN\",\n  \"initialDeposit\": \"1000.00\"\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts", "host": ["{{baseUrl}}"], "path": ["accounts"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "const b = pm.response.json();",
+              "pm.collectionVariables.set('savingsAccountId', b.id);",
+              "pm.collectionVariables.set('savingsAccountNumber', b.accountNumber);",
+              "pm.test('El saldo inicial es el deposito', () => pm.expect(b.balance).to.eql('1000.00'));",
+              "pm.test('RN-16 la cuenta de ahorro no cobra mantenimiento', function () {",
+              "  pm.expect(b.maintenanceFee).to.eql('0.00');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-10 · segunda cuenta de ahorro → 409",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{personalCustomerId}}\",\n  \"accountType\": \"AHORRO\",\n  \"currency\": \"PEN\",\n  \"initialDeposit\": \"50.00\"\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts", "host": ["{{baseUrl}}"], "path": ["accounts"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('409 Conflict', () => pm.response.to.have.status(409));",
+              "pm.test('Cita RN-10', () => pm.expect(pm.response.json().rule || '').to.include('RN-10'));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-11 · empresarial no puede tener ahorro → 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{businessCustomerId}}\",\n  \"accountType\": \"AHORRO\",\n  \"currency\": \"PEN\",\n  \"initialDeposit\": \"500.00\",\n  \"holders\": [\n    { \"documentType\": \"DNI\", \"documentNumber\": \"45678912\", \"fullName\": \"Luis Paredes\" }\n  ]\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts", "host": ["{{baseUrl}}"], "path": ["accounts"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('422 Unprocessable', () => pm.response.to.have.status(422));",
+              "pm.test('Cita RN-11', () => pm.expect(pm.response.json().rule || '').to.include('RN-11'));"
+            ]}
+          }]
+        },
+        {
+          "name": "Abrir cuenta CORRIENTE empresarial",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{businessCustomerId}}\",\n  \"accountType\": \"CORRIENTE\",\n  \"currency\": \"PEN\",\n  \"initialDeposit\": \"5000.00\",\n  \"holders\": [\n    { \"documentType\": \"DNI\", \"documentNumber\": \"45678912\", \"fullName\": \"Luis Paredes\" }\n  ]\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts", "host": ["{{baseUrl}}"], "path": ["accounts"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "const b = pm.response.json();",
+              "pm.collectionVariables.set('checkingAccountId', b.id);",
+              "pm.test('RN-17 la corriente si cobra mantenimiento', function () {",
+              "  pm.expect(parseFloat(b.maintenanceFee)).to.be.above(0);",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "Consultar saldo",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/balance", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "balance"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Importe con 2 decimales', () => pm.expect(pm.response.json().balance).to.match(/^-?\\d+\\.\\d{2}$/));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "04 · Movimientos e idempotencia (RN-19, RN-29)",
+      "item": [
+        {
+          "name": "Depósito (guarda la Idempotency-Key)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": { "type": "text/javascript", "exec": [
+                "// Se guarda la llave para reenviarla identica en la carpeta 08.",
+                "pm.collectionVariables.set('depositIdempotencyKey', pm.variables.replaceIn('{{$guid}}'));"
+              ]}
+            },
+            {
+              "listen": "test",
+              "script": { "type": "text/javascript", "exec": [
+                "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                "const b = pm.response.json();",
+                "pm.collectionVariables.set('firstDepositTxId', b.transaction.id);",
+                "pm.test('El saldo sube a 1200.00', () => pm.expect(b.balanceAfter).to.eql('1200.00'));"
+              ]}
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{depositIdempotencyKey}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"200.00\",\n  \"currency\": \"PEN\",\n  \"description\": \"Deposito en ventanilla\"\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/deposits", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "deposits"] }
+          }
+        },
+        {
+          "name": "Retiro",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"100.00\",\n  \"currency\": \"PEN\",\n  \"description\": \"Retiro cajero\"\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/withdrawals", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "withdrawals"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "pm.test('El saldo baja a 1100.00', () => pm.expect(pm.response.json().balanceAfter).to.eql('1100.00'));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-19 · retiro mayor al saldo → 422 BNK-1002",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"999999.00\",\n  \"currency\": \"PEN\",\n  \"description\": \"Retiro imposible\"\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/withdrawals", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "withdrawals"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('422 Unprocessable', () => pm.response.to.have.status(422));",
+              "pm.test('Codigo BNK-1002 (saldo insuficiente)', () => pm.expect(pm.response.json().code).to.eql('BNK-1002'));"
+            ]}
+          }]
+        },
+        {
+          "name": "Listar movimientos",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/transactions?page=0&size=20", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "transactions"], "query": [{ "key": "page", "value": "0" }, { "key": "size", "value": "20" }] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Devuelve objeto de pagina, no array desnudo', function () {",
+              "  const b = pm.response.json();",
+              "  pm.expect(b).to.have.property('content');",
+              "  pm.expect(b).to.have.property('totalElements');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "Últimos 10 movimientos",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/transactions/last?limit=10", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "transactions", "last"], "query": [{ "key": "limit", "value": "10" }] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Como maximo 10', () => pm.expect(pm.response.json().length).to.be.at.most(10));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "05 · Créditos y tarjetas (RN-40 a RN-66)",
+      "item": [
+        {
+          "name": "Solicitar crédito PERSONAL",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{personalCustomerId}}\",\n  \"creditType\": \"PERSONAL\",\n  \"principalAmount\": \"6000.00\",\n  \"currency\": \"PEN\",\n  \"termMonths\": 12,\n  \"annualInterestRate\": \"0.18\",\n  \"firstDueDate\": \"2026-09-15\"\n}" },
+            "url": { "raw": "{{baseUrl}}/credits", "host": ["{{baseUrl}}"], "path": ["credits"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "pm.collectionVariables.set('creditId', pm.response.json().id);"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-42 · el cronograma cuadra con el total",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/credits/{{creditId}}/installments", "host": ["{{baseUrl}}"], "path": ["credits", "{{creditId}}", "installments"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "const cuotas = pm.response.json().content || pm.response.json();",
+              "pm.test('Genera 12 cuotas', () => pm.expect(cuotas.length).to.eql(12));",
+              "pm.test('Ninguna cuota es cero o negativa', function () {",
+              "  // El bug clasico del redondeo: si la ultima cuota se ajusta mal,",
+              "  // aparece un importe negativo o el credito nunca queda saldado.",
+              "  cuotas.forEach(c => pm.expect(parseFloat(c.amount)).to.be.above(0));",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-40 · segundo crédito personal → 422",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{personalCustomerId}}\",\n  \"creditType\": \"PERSONAL\",\n  \"principalAmount\": \"1000.00\",\n  \"currency\": \"PEN\",\n  \"termMonths\": 6,\n  \"annualInterestRate\": \"0.18\",\n  \"firstDueDate\": \"2026-09-15\"\n}" },
+            "url": { "raw": "{{baseUrl}}/credits", "host": ["{{baseUrl}}"], "path": ["credits"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('422 Unprocessable', () => pm.response.to.have.status(422));",
+              "pm.test('Codigo BNK-1006 y RN-40', function () {",
+              "  pm.expect(pm.response.json().code).to.eql('BNK-1006');",
+              "  pm.expect(pm.response.json().rule || '').to.include('RN-40');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-45 · consultar deuda vencida",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/credits/customers/{{personalCustomerId}}/overdue", "host": ["{{baseUrl}}"], "path": ["credits", "customers", "{{personalCustomerId}}", "overdue"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Credito recien otorgado: sin deuda vencida', function () {",
+              "  pm.expect(pm.response.json().hasOverdueDebt).to.eql(false);",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-50 · pagar cuota (pago de terceros)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"200.00\",\n  \"currency\": \"PEN\",\n  \"source\": \"EXTERNAL\",\n  \"payerCustomerId\": \"{{businessCustomerId}}\"\n}" },
+            "url": { "raw": "{{baseUrl}}/credits/{{creditId}}/payments", "host": ["{{baseUrl}}"], "path": ["credits", "{{creditId}}", "payments"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "pm.test('RN-50 acepta que pague un tercero', function () {",
+              "  pm.expect(pm.response.json()).to.have.property('appliedInstallments');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "Emitir tarjeta de CRÉDITO",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"customerId\": \"{{personalCustomerId}}\",\n  \"cardType\": \"CREDIT\",\n  \"currency\": \"PEN\",\n  \"approvedLimit\": \"3000.00\"\n}" },
+            "url": { "raw": "{{baseUrl}}/cards", "host": ["{{baseUrl}}"], "path": ["cards"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "const b = pm.response.json();",
+              "pm.collectionVariables.set('creditCardId', b.id);",
+              "pm.test('RN-76 el numero SIEMPRE va enmascarado', function () {",
+              "  pm.expect(b.maskedCardNumber).to.match(/^\\*{4}-\\*{4}-\\*{4}-\\d{4}$/);",
+              "  pm.expect(JSON.stringify(b)).to.not.match(/\"cardNumber\"/);",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-62 · consumo que excede la línea → 422 BNK-1003",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"99999.00\",\n  \"currency\": \"PEN\",\n  \"merchant\": \"Tienda cara\"\n}" },
+            "url": { "raw": "{{baseUrl}}/cards/{{creditCardId}}/charges", "host": ["{{baseUrl}}"], "path": ["cards", "{{creditCardId}}", "charges"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('422 Unprocessable', () => pm.response.to.have.status(422));",
+              "pm.test('Codigo BNK-1003', () => pm.expect(pm.response.json().code).to.eql('BNK-1003'));"
+            ]}
+          }]
+        },
+        {
+          "name": "Consumo válido con tarjeta de crédito",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"500.00\",\n  \"currency\": \"PEN\",\n  \"merchant\": \"Grifo Primax\"\n}" },
+            "url": { "raw": "{{baseUrl}}/cards/{{creditCardId}}/charges", "host": ["{{baseUrl}}"], "path": ["cards", "{{creditCardId}}", "charges"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-61 · la línea disponible bajó",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/cards/{{creditCardId}}/available-limit", "host": ["{{baseUrl}}"], "path": ["cards", "{{creditCardId}}", "available-limit"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('3000 - 500 = 2500.00 disponible', function () {",
+              "  pm.expect(pm.response.json().availableLimit).to.eql('2500.00');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-102 · últimos 10 movimientos de la tarjeta",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/cards/{{creditCardId}}/movements/last?limit=10", "host": ["{{baseUrl}}"], "path": ["cards", "{{creditCardId}}", "movements", "last"], "query": [{ "key": "limit", "value": "10" }] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Como maximo 10', () => pm.expect(pm.response.json().length).to.be.at.most(10));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "06 · Transferencias (RN-80 a RN-86)",
+      "item": [
+        {
+          "name": "RN-82 · origen = destino → 400 BNK-1004",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"sourceAccountId\": \"{{savingsAccountId}}\",\n  \"targetAccountId\": \"{{savingsAccountId}}\",\n  \"amount\": \"10.00\"\n}" },
+            "url": { "raw": "{{baseUrl}}/transfers/own", "host": ["{{baseUrl}}"], "path": ["transfers", "own"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('400 Bad Request', () => pm.response.to.have.status(400));",
+              "pm.test('Codigo BNK-1004', () => pm.expect(pm.response.json().code).to.eql('BNK-1004'));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-81 · transferencia a terceros",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"sourceAccountId\": \"{{checkingAccountId}}\",\n  \"targetAccountNumber\": \"{{savingsAccountNumber}}\",\n  \"amount\": \"250.00\",\n  \"currency\": \"PEN\",\n  \"description\": \"Pago a proveedor\"\n}" },
+            "url": { "raw": "{{baseUrl}}/transfers/third-party", "host": ["{{baseUrl}}"], "path": ["transfers", "third-party"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "pm.test('Queda COMPLETED', () => pm.expect(pm.response.json().status).to.eql('COMPLETED'));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-84 · el doble asiento llegó a destino",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/balance", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "balance"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('1100 + 250 = 1350.00', function () {",
+              "  // Si el debito se aplico pero el abono no, aqui se ve.",
+              "  pm.expect(pm.response.json().balance).to.eql('1350.00');",
+              "});"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "07 · Monedero Yanki (RN-90 a RN-95)",
+      "item": [
+        {
+          "name": "RN-90 · crear monedero (sin ser cliente del banco)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": { "type": "text/javascript", "exec": [
+                "pm.collectionVariables.set('walletPhone', '9' + pm.collectionVariables.get('runId'));"
+              ]}
+            },
+            {
+              "listen": "test",
+              "script": { "type": "text/javascript", "exec": [
+                "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                "pm.test('RN-90 basta documento, celular, IMEI y correo', function () {",
+                "  const b = pm.response.json();",
+                "  pm.expect(b.phoneNumber).to.eql(pm.collectionVariables.get('walletPhone'));",
+                "  pm.expect(b.balance).to.eql('0.00');",
+                "});"
+              ]}
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"documentType\": \"DNI\",\n  \"documentNumber\": \"7{{runId}}\",\n  \"phoneNumber\": \"{{walletPhone}}\",\n  \"imei\": \"356938035643809\",\n  \"email\": \"yanki{{runId}}@example.com\"\n}" },
+            "url": { "raw": "{{baseUrl}}/wallets", "host": ["{{baseUrl}}"], "path": ["wallets"] }
+          }
+        },
+        {
+          "name": "Recargar monedero",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"100.00\",\n  \"currency\": \"PEN\",\n  \"source\": \"CASH\"\n}" },
+            "url": { "raw": "{{baseUrl}}/wallets/{{walletPhone}}/topups", "host": ["{{baseUrl}}"], "path": ["wallets", "{{walletPhone}}", "topups"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('201 Created', () => pm.response.to.have.status(201));",
+              "pm.test('Saldo 100.00', () => pm.expect(pm.response.json().balanceAfter).to.eql('100.00'));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-93 · enviar a un celular sin monedero → 404",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{$guid}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"targetPhoneNumber\": \"900000000\",\n  \"amount\": \"10.00\"\n}" },
+            "url": { "raw": "{{baseUrl}}/wallets/{{walletPhone}}/transfers", "host": ["{{baseUrl}}"], "path": ["wallets", "{{walletPhone}}", "transfers"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('404 Not Found', () => pm.response.to.have.status(404));",
+              "pm.test('Codigo BNK-2000', () => pm.expect(pm.response.json().code).to.eql('BNK-2000'));"
+            ]}
+          }]
+        },
+        {
+          "name": "Movimientos del monedero",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/wallets/{{walletPhone}}/movements?page=0&size=20", "host": ["{{baseUrl}}"], "path": ["wallets", "{{walletPhone}}", "movements"], "query": [{ "key": "page", "value": "0" }, { "key": "size", "value": "20" }] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "pm.test('Registro la recarga', () => pm.expect(pm.response.json().totalElements).to.be.at.least(1));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "08 · Idempotencia (RN-29)",
+      "item": [
+        {
+          "name": "Reenviar el depósito con la MISMA Idempotency-Key",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "{{depositIdempotencyKey}}" }
+            ],
+            "body": { "mode": "raw", "raw": "{\n  \"amount\": \"200.00\",\n  \"currency\": \"PEN\",\n  \"description\": \"Deposito en ventanilla\"\n}" },
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/deposits", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "deposits"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "// La prueba que justifica toda la maquinaria de idempotencia: el",
+              "// cliente movil reintenta tras un timeout y el deposito NO se duplica.",
+              "pm.test('Devuelve el mismo movimiento, no uno nuevo', function () {",
+              "  const b = pm.response.json();",
+              "  pm.expect(b.transaction.id).to.eql(pm.collectionVariables.get('firstDepositTxId'));",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "El saldo NO se duplicó",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/balance", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "balance"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('Sigue en 1350.00, no 1550.00', function () {",
+              "  pm.expect(pm.response.json().balance).to.eql('1350.00');",
+              "});"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "09 · Reportes y cierre de sesión",
+      "item": [
+        {
+          "name": "RN-100 · promedio diario del mes",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/accounts/{{savingsAccountId}}/reports/daily-average?month=2026-08", "host": ["{{baseUrl}}"], "path": ["accounts", "{{savingsAccountId}}", "reports", "daily-average"], "query": [{ "key": "month", "value": "2026-08" }] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));"
+            ]}
+          }]
+        },
+        {
+          "name": "RN-103 · resumen consolidado de productos",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/customers/{{personalCustomerId}}/products/summary", "host": ["{{baseUrl}}"], "path": ["customers", "{{personalCustomerId}}", "products", "summary"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK incluso si alguna fuente falla', function () {",
+              "  // RN-103: nunca un 503. Si un servicio no responde, devuelve lo",
+              "  // que si pudo obtener con partial = true.",
+              "  pm.response.to.have.status(200);",
+              "});",
+              "const b = pm.response.json();",
+              "pm.test('Trae las tres familias de producto', function () {",
+              "  pm.expect(b).to.have.property('accounts');",
+              "  pm.expect(b).to.have.property('credits');",
+              "  pm.expect(b).to.have.property('cards');",
+              "  pm.expect(b).to.have.property('partial');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "Refresh del token",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}" },
+            "url": { "raw": "{{baseUrl}}/auth/refresh", "host": ["{{baseUrl}}"], "path": ["auth", "refresh"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "const b = pm.response.json();",
+              "pm.collectionVariables.set('accessToken', b.accessToken);",
+              "pm.collectionVariables.set('refreshToken', b.refreshToken);"
+            ]}
+          }]
+        },
+        {
+          "name": "Logout",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}" },
+            "url": { "raw": "{{baseUrl}}/auth/logout", "host": ["{{baseUrl}}"], "path": ["auth", "logout"] }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [
+              "pm.test('204 No Content', () => pm.response.to.have.status(204));"
+            ]}
+          }]
+        }
+      ]
+    }
+  ]
+}
